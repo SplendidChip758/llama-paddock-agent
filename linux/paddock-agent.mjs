@@ -12,6 +12,7 @@
  *   - service restart / status and recent journal logs
  *   - the GPU check: GPU lines from Ollama's log since it started, the nvidia_uvm module, and reloading it
  *   - when Ollama started model runners, for the dashboard's reload warnings
+ *   - updating itself to the newest release, through the installer's updater
  *
  * Every endpoint except /health needs `Authorization: Bearer <PADDOCK_AGENT_TOKEN>`.
  * The port serves HTTPS with the agent's own key, and plain HTTP unless PADDOCK_AGENT_HTTP=off.
@@ -40,7 +41,11 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 
-const VERSION = "0.9.0";
+const VERSION = "0.10.0-dev.2";
+// The agent API's protocol, reported in /health and /stats. Unlike VERSION it only goes up when the
+// API changes in a way older dashboards can't follow (a route or field removed or changing meaning),
+// never for fixes or new optional fields. The dashboard compares it with the range it supports.
+const PROTOCOL = 1;
 const TOKEN = process.env.PADDOCK_AGENT_TOKEN || "";
 const UNIT = process.env.PADDOCK_OLLAMA_UNIT || "ollama.service";
 const OVERRIDE_PATH =
@@ -374,7 +379,7 @@ async function putEnv(body) {
 // Ollama's log since its last start (discovery at startup, CUDA/ROCm errors later), and on Linux the
 // nvidia_uvm module, which CUDA needs and which a suspend and resume can break. The dashboard
 // decides what the lines mean, so newer Ollama wording only needs a dashboard update.
-// Keep GPU_LOG_RE and gpuLogLines() the same in both agents.
+// Keep GPU_LOG_RE and gpuLogLines() the same in the Windows agent (llama-paddock-win-agent).
 const GPU_LOG_RE = /cuda|cudart|nvcuda|nvml|nvidia|rocm|\bhip\b|amdgpu|gpu|vram|inference compute|offload|library=/i;
 const GPU_LOG_KEEP = 150;
 
@@ -447,7 +452,7 @@ async function reloadUvm() {
 // ------------------------------------------------------------------ model loads
 // Ollama logs "llama runner started in N seconds" once per model load. The dashboard only sees
 // loads that last until a poll, so these times tell it about models that load and unload between
-// polls, such as when a client sends keep_alive 0. Keep RUNNER_STARTED_RE the same in both agents.
+// polls, such as when a client sends keep_alive 0. Keep RUNNER_STARTED_RE the same in the Windows agent.
 const RUNNER_STARTED_RE = /llama runner started in/;
 
 async function runnerStarts(since) {
@@ -464,7 +469,7 @@ async function runnerStarts(since) {
 //   [GIN] 2026/11/02 - 09:14:07 | 200 |  4.551040958s |   192.168.30.20 | POST     "/api/chat"
 // Only these fields are read; Ollama's log has no prompts or responses. A line that starts like one
 // but doesn't parse, such as from a newer Ollama, is counted as skipped rather than misread.
-// Keep this section the same in both agents.
+// Keep this section the same in the Windows agent.
 const GIN_PREFIX = "[GIN] ";
 const DURATION_MS = { h: 3600e3, m: 60e3, s: 1e3, ms: 1, "µs": 1e-3, us: 1e-3, ns: 1e-6 };
 /** Requests one call returns at most; the dashboard asks again from where it stopped. */
@@ -591,7 +596,7 @@ async function readRequests(since) {
 // The agent makes its own ECDSA key and a self-signed certificate for it. Node can't write X.509
 // certificates, and Windows has no openssl, so a minimal DER encoder builds one. The dashboard pins
 // the key (SHA-256 of its SPKI), not the certificate: the certificate never expires, and making a
-// new one from the same key needs no new pin. Keep this section the same in both agents.
+// new one from the same key needs no new pin. Keep this section the same in the Windows agent.
 function derLength(n) {
   if (n < 0x80) return Buffer.from([n]);
   const bytes = [];
@@ -688,6 +693,44 @@ function listenBoth(onRequest, port, bind, label) {
   return tls?.fingerprint ?? null;
 }
 
+// ------------------------------------------------------------------ self-update
+// The dashboard updates the agent through the updater the installer writes, which checks the release
+// against its SHA256SUMS, keeps the token and key, and restarts this service. It runs as its own
+// transient unit so it outlives this process. A failed run stays loaded, so GET /update can show why.
+const UPDATER = "/usr/local/bin/update-llama-paddock-agent";
+const UPDATE_UNIT = "llama-paddock-agent-update.service";
+// the updater's argument for each channel; the dashboard can't pass a tag, which would pin the agent to it
+const UPDATE_CHANNELS = { stable: "latest", dev: "dev" };
+
+const canSelfUpdate = () => DRY_RUN || fs.existsSync(UPDATER);
+
+async function updateStatus() {
+  if (DRY_RUN) return { state: "idle", dry_run: true };
+  const r = await run("systemctl", ["show", UPDATE_UNIT, "-p", "ActiveState", "-p", "Result"]);
+  const props = Object.fromEntries(r.stdout.split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  const active = props.ActiveState || "inactive";
+  // a successful run unloads itself, so it looks the same as no run at all
+  const state = active === "active" || active === "activating" ? "running" : active === "failed" ? "failed" : "idle";
+  if (state !== "failed") return { state };
+  const log = await run("journalctl", ["-u", UPDATE_UNIT, "-n", "40", "-o", "cat", "--no-pager"]);
+  return { state, result: props.Result || null, log: log.stdout.split("\n").filter(Boolean) };
+}
+
+async function startUpdate(body) {
+  const name = body?.channel ?? "stable";
+  const channel = Object.hasOwn(UPDATE_CHANNELS, name) ? UPDATE_CHANNELS[name] : null;
+  if (!channel) throw httpError(400, 'channel must be "stable" or "dev"');
+  if (!canSelfUpdate()) throw httpError(409, `${UPDATER} is missing: run the agent installer on this host once to add it`);
+  if (DRY_RUN) return { ok: true, dry_run: true, channel: name };
+  if ((await updateStatus()).state === "running") throw httpError(409, "an update is already running");
+  // a failed earlier run keeps the unit name taken
+  await run("systemctl", ["reset-failed", UPDATE_UNIT]);
+  const r = await run("systemd-run", [`--unit=${UPDATE_UNIT}`, "--description=llama-paddock agent update", UPDATER, channel], 30_000);
+  if (r.code !== 0) throw httpError(500, `could not start the updater: ${r.stderr.trim() || `systemd-run exited with ${r.code}`}`);
+  console.log(`updating to the newest ${name} release (journalctl -u ${UPDATE_UNIT})`);
+  return { ok: true, channel: name };
+}
+
 // ------------------------------------------------------------------ HTTP
 function httpError(status, detail) {
   return Object.assign(new Error(detail), { status });
@@ -712,10 +755,10 @@ async function readJson(req) {
 }
 
 const routes = {
-  "GET /health": async () => ({ ok: true, version: VERSION, platform: "linux", hostname: os.hostname(), fingerprint: FINGERPRINT }),
+  "GET /health": async () => ({ ok: true, version: VERSION, protocol: PROTOCOL, platform: "linux", hostname: os.hostname(), fingerprint: FINGERPRINT, self_update: canSelfUpdate() }),
   "GET /stats": async () => {
     const [nvidia, service] = await Promise.all([nvidiaStats(), serviceStatus()]);
-    return { ts: Date.now() / 1000, version: VERSION, platform: "linux", fingerprint: FINGERPRINT, system: systemStats(), nvidia, service };
+    return { ts: Date.now() / 1000, version: VERSION, protocol: PROTOCOL, platform: "linux", fingerprint: FINGERPRINT, self_update: canSelfUpdate(), system: systemStats(), nvidia, service };
   },
   "GET /env": async () => {
     const st = readEnvState();
@@ -737,6 +780,8 @@ const routes = {
     return { ts: Date.now() / 1000, platform: "linux", log, nvidia_uvm };
   },
   "POST /gpu/reload-uvm": async () => reloadUvm(),
+  "GET /update": async () => updateStatus(),
+  "POST /update": async (req) => startUpdate(await readJson(req)),
   "GET /runner-starts": async (_req, url) => {
     const now = Date.now() / 1000;
     const since = Math.max(now - 86400, Math.min(Number(url.searchParams.get("since")) || now - 3600, now));

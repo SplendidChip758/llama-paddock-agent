@@ -154,6 +154,10 @@ function diskUsage(p) {
   } catch { return null; }
 }
 
+function diskKey(p, d) {
+  try { return `dev:${fs.statSync(p).dev}`; } catch { return `${d.total}:${d.used}`; }
+}
+
 function ollamaProcesses() {
   let server = null, rss = 0, runners = 0;
   let pids = [];
@@ -182,7 +186,7 @@ function systemStats() {
   for (const p of ["/", ...EXTRA_DISKS, ...(modelsDir ? [modelsDir] : [])]) {
     const d = diskUsage(p);
     if (!d) continue;
-    const key = `${d.total}:${d.used}`;
+    const key = diskKey(p, d);
     if (seen.has(key)) continue;
     seen.add(key);
     disks.push(d);

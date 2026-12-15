@@ -44,6 +44,12 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:11435/stats)" = 401
           curl -fsS -H "Authorization: Bearer ci-token" http://127.0.0.1:11435/stats > /dev/null
 
+      - name: Disk aliases, independent filesystems, subvolumes and project quotas
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y btrfs-progs xfsprogs
+          sudo unshare --mount --propagation private bash test/disks.sh "$(command -v node)"
+
   # PRs into main are merged with a merge commit, so every commit in them reaches
   # semantic-release, not just the PR title. PRs into dev are squash-merged, and
   # the pr-title check covers them.

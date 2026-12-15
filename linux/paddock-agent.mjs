@@ -144,14 +144,42 @@ function netRates() {
   return { rx_bps, tx_bps };
 }
 
-function diskUsage(p) {
+// Btrfs gives each subvolume its own st_dev. Its mount source identifies the shared pool,
+// including for nested subvolumes reached through an existing mount.
+function btrfsSource(p, mounts) {
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOCTTY);
   try {
-    const s = fs.statfsSync(p);
+    const id = /^mnt_id:\s*(\d+)$/m.exec(readText(`/proc/self/fdinfo/${fd}`) || "")?.[1];
+    const mount = mounts.find((line) => line.startsWith(`${id} `));
+    return mount?.split(" - ")[1]?.match(/^btrfs (\S+) /)?.[1];
+  } finally { fs.closeSync(fd); }
+}
+
+function diskStats(paths) {
+  const disks = [], seen = new Set();
+  let mounts;
+  for (const p of paths) {
+    let s;
+    try { s = fs.statfsSync(p); } catch { continue; }
     const total = s.blocks * s.bsize;
     const free = s.bavail * s.bsize;
     const used = (s.blocks - s.bfree) * s.bsize;
-    return { path: p, total, used, free, pct: used + free > 0 ? +((used / (used + free)) * 100).toFixed(1) : 0 };
-  } catch { return null; }
+    let key = `path:${p}`;
+    try {
+      key = `dev:${fs.statSync(p).dev}`;
+      if ((s.type >>> 0) === 0x9123683e) { // BTRFS_SUPER_MAGIC
+        mounts ??= (readText("/proc/self/mountinfo") || "").split("\n");
+        const source = btrfsSource(p, mounts);
+        if (source) key = `btrfs:${source}`;
+      }
+    } catch { /* keep a readable disk even when its identity is unavailable */ }
+    // A directory with a project quota can report a smaller capacity on the same device.
+    key += `:${total}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    disks.push({ path: p, total, used, free, pct: used + free > 0 ? +((used / (used + free)) * 100).toFixed(1) : 0 });
+  }
+  return disks;
 }
 
 function ollamaProcesses() {
@@ -176,17 +204,8 @@ function systemStats() {
   const swapTotal = mi.SwapTotal || 0;
   const swapUsed = swapTotal - (mi.SwapFree || 0);
 
-  const disks = [];
-  const seen = new Set();
   const modelsDir = readEnvState().managed.OLLAMA_MODELS;
-  for (const p of ["/", ...EXTRA_DISKS, ...(modelsDir ? [modelsDir] : [])]) {
-    const d = diskUsage(p);
-    if (!d) continue;
-    const key = `${d.total}:${d.used}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    disks.push(d);
-  }
+  const disks = diskStats(["/", ...EXTRA_DISKS, ...(modelsDir ? [modelsDir] : [])]);
 
   return {
     hostname: os.hostname(),
